@@ -130,7 +130,7 @@ def _session_from_socket_environ(environ: dict) -> dict:
         session_cookie = cookies.get("session")
         if session_cookie is None:
             return {}
-        verified = TimestampSigner(SESSION_SECRET_KEY).unsign(
+        verified = TimestampSigner(SESSION_SECRET_KEY, salt="starlette.sessions").unsign(
             session_cookie.value.encode("utf-8"),
             max_age=14 * 24 * 60 * 60
         )
