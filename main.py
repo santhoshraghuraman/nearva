@@ -251,7 +251,15 @@ async def same_origin_protection(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and origin.rstrip("/") not in set(SOCKETIO_ALLOWED_ORIGINS):
             return JSONResponse({"detail": "Cross-origin request rejected."}, status_code=403)
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)")
+    if os.environ.get("VERCEL") == "1":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
 app.add_middleware(GZipMiddleware, minimum_size=1000) # Compress responses > 1KB
 
 async def supabase_request(method: str, endpoint: str, data: dict = None, params: dict = None):
@@ -489,7 +497,8 @@ async def send_message(request: Request):
 
     # Real-time Notification to Recipient (for badges)
     recipient_id = chat_id.split("_worker_")[1] if sender_type == "user" else chat_id.split("_worker_")[0].replace("user_", "")
-    await broadcast_event(str(recipient_id), "notify_message", {"roomId": chat_id, "message": message})
+    recipient_room = f"worker_{recipient_id}" if sender_type == "user" else f"user_{recipient_id}"
+    await broadcast_event(recipient_room, "notify_message", {"roomId": chat_id, "message": message})
 
     return JSONResponse({"status": "success", "data": msg_data})
 
@@ -617,9 +626,16 @@ async def create_job_request(request: Request):
         return JSONResponse({"status": "exists", "message": "Request already active."})
 
     # ── Subscription Guard ──
-    worker_check = await supabase_request("GET", f"workers?id=eq.{worker_id}&select=subscription_status")
-    w_data = worker_check.json()
-    if w_data and w_data[0].get("subscription_status") == "EXPIRED":
+    worker_check = await supabase_request(
+        "GET",
+        f"workers?id=eq.{worker_id}&select=id,verification_status,subscription_status"
+    )
+    w_data = worker_check.json() if worker_check.is_success else []
+    if not w_data:
+        raise HTTPException(status_code=404, detail="Worker not found.")
+    if w_data[0].get("verification_status") != "VERIFIED":
+        raise HTTPException(status_code=403, detail="This worker is not verified.")
+    if w_data[0].get("subscription_status") == "EXPIRED":
         return JSONResponse({"status": "error", "message": "Worker is currently unavailable (Subscription Expiry)."}, status_code=403)
 
     res = await supabase_request("POST", "job_requests", data={
@@ -697,9 +713,16 @@ async def update_job_status(job_id: str, request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid request body.")
 
-    allowed = {"pending", "accepted", "rejected", "in_progress", "completed"}
-    if new_status not in allowed:
-        raise HTTPException(status_code=422, detail=f"Status must be one of {allowed}")
+    allowed_transitions = {
+        "pending": {"accepted", "rejected"},
+        "accepted": {"in_progress", "rejected"},
+        "in_progress": {"completed"},
+        "rejected": set(),
+        "completed": set(),
+    }
+    current_status = job_rows[0].get("status")
+    if new_status not in allowed_transitions.get(current_status, set()):
+        raise HTTPException(status_code=409, detail="Invalid job status transition.")
 
     from datetime import datetime, timezone
     res = await supabase_request("PATCH", f"job_requests?id=eq.{job_id}", data={
@@ -935,15 +958,14 @@ async def register_worker(
     await notify_admin('worker_created', inserted_data[0] if isinstance(inserted_data, list) else inserted_data)
 
     return JSONResponse({
-        "status": "success", 
+        "status": "success",
         "worker_id": worker_id,
         "worker": {
             "name": name,
             "service": service,
             "experience": experience,
             "phone": phone,
-            "ambassador_name": ambassador_name,
-            "ambassador_phone": ambassador_phone
+            "ambassador_name": ambassador_name
         }
     })
 
