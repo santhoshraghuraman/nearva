@@ -840,9 +840,24 @@ async def handle_register(sid, data):
 @sio.on("join")
 async def handle_join(sid, data):
     identity = await _socket_session(sid)
-    chat_id = data.get("chat_id") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return
+
+    chat_id = data.get("chat_id") or data.get("roomId")
     if chat_id and _chat_room_allowed(identity, str(chat_id)):
         await sio.enter_room(sid, str(chat_id))
+
+    # Always join only the personal notification room derived from the verified
+    # cookie session; never use user_id/is_admin values sent by the browser.
+    user_id = identity.get("user_id")
+    worker_id = identity.get("worker_id")
+    if user_id is not None:
+        await sio.enter_room(sid, f"user_{user_id}")
+    elif worker_id is not None:
+        await sio.enter_room(sid, f"worker_{worker_id}")
+
+    if _is_admin_session(identity):
+        await sio.enter_room(sid, "admin_room")
 
 @sio.on("leave")
 async def handle_leave(sid, data):
