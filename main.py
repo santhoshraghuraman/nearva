@@ -17,7 +17,7 @@ from fastapi_socketio import SocketManager
 
 # Load environment variables explicitly
 load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
-print(f"DEBUG: OTP_DEV_MODE is {os.environ.get('OTP_DEV_MODE')}")
+# Authentication mode is intentionally not logged.
 
 import cloudinary
 import cloudinary.uploader
@@ -57,23 +57,55 @@ app = FastAPI(lifespan=lifespan)
 sm = SocketManager(app=app, mount_location='/socket.io')
 sio = sm._sio
 
+
+def _is_admin_session(session: dict) -> bool:
+    return session.get("admin_logged_in") is True
+
+def _chat_room_allowed(session: dict, chat_id: str) -> bool:
+    """Return True only when the signed-in user or worker belongs to this chat."""
+    if not isinstance(chat_id, str) or "_worker_" not in chat_id:
+        return False
+    user_room, worker_id = chat_id.split("_worker_", 1)
+    if not user_room.startswith("user_") or not worker_id:
+        return False
+    user_id = session.get("user_id")
+    if user_id is not None and user_room == f"user_{user_id}":
+        return True
+    session_worker_id = session.get("worker_id")
+    return session_worker_id is not None and worker_id == str(session_worker_id)
+
+def _personal_room_allowed(session: dict, room_id: str) -> bool:
+    if _is_admin_session(session) and room_id == "admin_room":
+        return True
+    return str(session.get("user_id") or session.get("worker_id") or "") == str(room_id)
+
+async def _socket_session(sid: str) -> dict:
+    try:
+        return await sio.get_session(sid)
+    except Exception:
+        return {}
+
 @sio.on('join-room')
 async def handle_join_room(sid, data):
-    room_id = data.get('roomId')
-    if room_id:
-        sio.enter_room(sid, room_id)
-        print(f"User joined: {room_id}")
+    identity = await _socket_session(sid)
+    room_id = data.get("roomId") if isinstance(data, dict) else None
+    if room_id and (_personal_room_allowed(identity, str(room_id)) or _chat_room_allowed(identity, str(room_id))):
+        await sio.enter_room(sid, str(room_id))
 
 @sio.on('join')
 async def handle_join(sid, data):
-    user_id = data.get('user_id') # Personal notification room
-    if user_id:
-        sio.enter_room(sid, str(user_id))
-    
-    # Check for admin room join
-    if data.get('is_admin') is True:
-        sio.enter_room(sid, 'admin_room')
-        print(f"Admin joined: {sid}")
+    identity = await _socket_session(sid)
+    if not isinstance(data, dict):
+        return
+    chat_id = data.get("chat_id") or data.get("roomId")
+    if chat_id and _chat_room_allowed(identity, str(chat_id)):
+        await sio.enter_room(sid, str(chat_id))
+        return
+    own_room = identity.get("user_id") or identity.get("worker_id")
+    if own_room is not None:
+        await sio.enter_room(sid, str(own_room))
+    if _is_admin_session(identity):
+        await sio.enter_room(sid, "admin_room")
 
 async def broadcast_event(room: str, event_type: str, data: dict = None):
     """Universal event dispatcher for real-time synchronization."""
@@ -84,55 +116,70 @@ async def broadcast_event(room: str, event_type: str, data: dict = None):
     }, room=room)
 
 async def notify_admin(event_type: str, data: dict = None):
-    """Broadcast an update to all connected admins."""
+    """Broadcast an update to connected admin sessions."""
     await broadcast_event('admin_room', event_type, data)
 
 @sio.on('leave')
 async def handle_leave(sid, data):
-    room_id = data.get('roomId')
-    if room_id:
-        sio.leave_room(sid, room_id)
+    identity = await _socket_session(sid)
+    room_id = data.get("roomId") if isinstance(data, dict) else None
+    if room_id and (_personal_room_allowed(identity, str(room_id)) or _chat_room_allowed(identity, str(room_id))):
+        await sio.leave_room(sid, str(room_id))
 
 @sio.on('send-message')
 async def handle_send_message(sid, data):
-    room_id = data.get('roomId')
-    message = data.get('message', '').strip()
-    sender_id = data.get('senderId')
-    sender_type = data.get('senderType')
-    
-    if room_id and message:
-        print(f"Message received: {data}")
-        # Broadcast to all in the room
-        await sio.emit('receive-message', {
-            'roomId': room_id,
-            'sender_id': sender_id,
-            'sender_type': sender_type,
-            'message': message,
-            'created_at': "now()" # Placeholder or iso format
-        }, room=room_id)
+    identity = await _socket_session(sid)
+    if not isinstance(data, dict):
+        return
+    room_id = data.get("roomId")
+    message = data.get("message", "")
+    if not isinstance(message, str) or not message.strip() or not room_id or not _chat_room_allowed(identity, str(room_id)):
+        return
+    sender_id = identity.get("user_id") or identity.get("worker_id")
+    sender_type = "user" if identity.get("user_id") is not None else "worker" if identity.get("worker_id") is not None else None
+    if sender_id is None or sender_type is None:
+        return
+    await sio.emit("receive-message", {
+        "roomId": str(room_id),
+        "sender_id": str(sender_id),
+        "sender_type": sender_type,
+        "message": message.strip(),
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }, room=str(room_id))
 
 @sio.on('typing')
 async def handle_typing(sid, data):
-    room_id = data.get('roomId')
-    is_typing = data.get('typing', False)
-    if room_id:
-        await sio.emit('typing-status', {
-            'typing': is_typing, 
-            'roomId': room_id
-        }, room=room_id, skip_sid=sid)
+    identity = await _socket_session(sid)
+    if not isinstance(data, dict):
+        return
+    room_id = data.get("roomId")
+    if room_id and _chat_room_allowed(identity, str(room_id)):
+        sender_id = identity.get("user_id") or identity.get("worker_id")
+        sender_type = "user" if identity.get("user_id") is not None else "worker"
+        await sio.emit("typing-status", {
+            "typing": bool(data.get("typing", False)),
+            "roomId": str(room_id),
+            "sender_id": str(sender_id),
+            "sender_type": sender_type
+        }, room=str(room_id), skip_sid=sid)
 
 @sio.on('delete-message')
 async def handle_delete_message(sid, data):
-    room_id = data.get('roomId')
-    message_id = data.get('messageId')
-    if room_id and message_id:
-        await sio.emit('message-deleted', {
-            'roomId': room_id,
-            'messageId': message_id
-        }, room=room_id)
+    # Persisted deletion and its notification are handled by the authenticated
+    # HTTP endpoint after verifying message ownership.
+    return
 
 # Add Middlewares
-app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SESSION_SECRET_KEY", "fallback-secret-key-123"))
+SESSION_SECRET_KEY = os.environ.get("SESSION_SECRET_KEY")
+if not SESSION_SECRET_KEY or len(SESSION_SECRET_KEY) < 32:
+    raise RuntimeError("SESSION_SECRET_KEY must be configured with at least 32 random characters.")
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET_KEY,
+    same_site="lax",
+    https_only=os.environ.get("VERCEL") == "1"
+)
 app.add_middleware(GZipMiddleware, minimum_size=1000) # Compress responses > 1KB
 
 async def supabase_request(method: str, endpoint: str, data: dict = None, params: dict = None):
@@ -329,15 +376,19 @@ async def terms_page(request: Request):
 async def send_message(request: Request):
     try:
         body = await request.json()
-        chat_id     = body.get("chat_id", "") or body.get("roomId", "")
-        sender_id   = body.get("sender_id", "") or body.get("senderId", "")
-        sender_type = body.get("sender_type", "")  # 'user' or 'worker'
-        message     = body.get("message", "").strip()
+        chat_id = body.get("chat_id", "") or body.get("roomId", "")
+        message = (body.get("message", "") or "").strip()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid request body.")
 
-    if not all([chat_id, sender_id, sender_type, message]):
+    if not chat_id or not message:
         raise HTTPException(status_code=422, detail="Missing required fields.")
+    if not _chat_room_allowed(request.session, str(chat_id)):
+        raise HTTPException(status_code=403, detail="You are not a participant in this chat.")
+    sender_id = request.session.get("user_id") or request.session.get("worker_id")
+    sender_type = "user" if request.session.get("user_id") is not None else "worker"
+    if sender_id is None:
+        raise HTTPException(status_code=401, detail="Sign in before sending messages.")
 
     # Persist to database
     res = await supabase_request("POST", "messages", data={
@@ -369,14 +420,27 @@ async def send_message(request: Request):
 
 
 @app.get("/api/messages/{chat_id}")
-async def get_messages(chat_id: str):
+async def get_messages(chat_id: str, request: Request):
+    if not _chat_room_allowed(request.session, chat_id):
+        raise HTTPException(status_code=403, detail="You are not a participant in this chat.")
     res = await supabase_request("GET", f"messages?chat_id=eq.{chat_id}&order=created_at.asc&limit=200")
     return JSONResponse({"status": "success", "messages": res.json()})
 
 
 @app.delete("/api/messages/{message_id}")
-async def delete_message(message_id: str):
-    res = await supabase_request("DELETE", f"messages?id=eq.{message_id}")
+async def delete_message(message_id: str, request: Request):
+    res = await supabase_request("GET", f"messages?id=eq.{message_id}&select=id,chat_id,sender_id,sender_type")
+    rows = res.json()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    message = rows[0]
+    identity_id = request.session.get("user_id") or request.session.get("worker_id")
+    identity_type = "user" if request.session.get("user_id") is not None else "worker"
+    if (identity_id is None or not _chat_room_allowed(request.session, message.get("chat_id", "")) or
+            str(message.get("sender_id")) != str(identity_id) or message.get("sender_type") != identity_type):
+        raise HTTPException(status_code=403, detail="You can only delete your own messages.")
+    await supabase_request("DELETE", f"messages?id=eq.{message_id}")
+    await broadcast_event(message["chat_id"], "message-deleted", {"roomId": message["chat_id"], "messageId": message_id})
     return JSONResponse({"status": "success", "message": "Deleted successfully"})
 
 
@@ -388,8 +452,10 @@ def mask_phone(ph: str) -> str:
 
 
 @app.get("/api/chats/worker/{worker_id}")
-async def get_worker_chats(worker_id: str):
-    """Returns all unique chats for a worker, with last message and user info."""
+async def get_worker_chats(worker_id: str, request: Request):
+    """Returns all unique chats for the authenticated worker."""
+    if str(request.session.get("worker_id") or "") != str(worker_id):
+        raise HTTPException(status_code=403, detail="You can only access your own chats.")
     res = await supabase_request(
         "GET", f"messages?chat_id=like.*_worker_{worker_id}*&order=created_at.desc&limit=500"
     )
@@ -419,8 +485,10 @@ async def get_worker_chats(worker_id: str):
 
 
 @app.get("/api/chats/user/{user_id}")
-async def get_user_chats(user_id: str):
-    """Returns all unique chats for a user, with last message and worker info."""
+async def get_user_chats(user_id: str, request: Request):
+    """Returns all unique chats for the authenticated user."""
+    if str(request.session.get("user_id") or "") != str(user_id):
+        raise HTTPException(status_code=403, detail="You can only access your own chats.")
     res = await supabase_request(
         "GET", f"messages?chat_id=like.user_{user_id}_worker_*&order=created_at.desc&limit=500"
     )
@@ -619,38 +687,54 @@ async def submit_feedback(request: Request):
 
 # ── SOCKET.IO HANDLERS ──────────────────────────────────────────────────────
 
+
 @sio.on("connect")
-async def handle_connect(sid, environ):
-    pass
+async def handle_connect(sid, environ, auth=None):
+    # The Socket.IO ASGI scope receives the signed Starlette session cookie.
+    scope = environ.get("asgi.scope", {})
+    http_session = scope.get("session", {})
+    identity = {
+        key: http_session.get(key)
+        for key in ("admin_logged_in", "user_id", "worker_id", "worker_role")
+    }
+    await sio.save_session(sid, identity)
 
 @sio.on("register")
 async def handle_register(sid, data):
-    # data: { "id": "user_123" or "worker_456" }
-    uid = data.get("id")
-    if uid:
-        await sio.enter_room(sid, str(uid))
-        print(f"Socket registered: {uid} (sid: {sid})")
+    identity = await _socket_session(sid)
+    own_id = identity.get("user_id") or identity.get("worker_id")
+    if own_id is not None:
+        await sio.enter_room(sid, str(own_id))
+    if _is_admin_session(identity):
+        await sio.enter_room(sid, "admin_room")
 
 @sio.on("join")
 async def handle_join(sid, data):
-    # data: { "chat_id": "..." }
-    chat_id = data.get("chat_id")
-    if chat_id:
-        await sio.enter_room(sid, chat_id)
-        print(f"Socket joined room: {chat_id}")
+    identity = await _socket_session(sid)
+    chat_id = data.get("chat_id") if isinstance(data, dict) else None
+    if chat_id and _chat_room_allowed(identity, str(chat_id)):
+        await sio.enter_room(sid, str(chat_id))
 
 @sio.on("leave")
 async def handle_leave(sid, data):
-    chat_id = data.get("chat_id")
-    if chat_id:
-        await sio.leave_room(sid, chat_id)
+    identity = await _socket_session(sid)
+    chat_id = data.get("chat_id") if isinstance(data, dict) else None
+    if chat_id and _chat_room_allowed(identity, str(chat_id)):
+        await sio.leave_room(sid, str(chat_id))
 
 @sio.on("typing")
 async def handle_typing(sid, data):
-    # data: { "chat_id": "...", "sender_id": "...", "is_typing": bool }
-    chat_id = data.get("chat_id")
-    if chat_id:
-        await sio.emit("user_typing", data, room=chat_id, skip_sid=sid)
+    identity = await _socket_session(sid)
+    chat_id = data.get("chat_id") if isinstance(data, dict) else None
+    if chat_id and _chat_room_allowed(identity, str(chat_id)):
+        sender_id = identity.get("user_id") or identity.get("worker_id")
+        sender_type = "user" if identity.get("user_id") is not None else "worker"
+        await sio.emit("user_typing", {
+            "chat_id": str(chat_id),
+            "sender_id": str(sender_id),
+            "sender_type": sender_type,
+            "is_typing": bool(data.get("is_typing", False))
+        }, room=str(chat_id), skip_sid=sid)
 
 # ── END SOCKET.IO HANDLERS ──────────────────────────────────────────────────
 
@@ -812,15 +896,17 @@ async def handle_verification_submit(request: Request):
 
 @app.post("/api/admin/login")
 async def admin_login(request: Request, password: str = Form(...)):
-    # Use environment variable or fallback to user specified password
-    if password == os.environ.get("ADMIN_PASSWORD", "AB125467#aaa1"):
+    configured_password = os.environ.get("ADMIN_PASSWORD")
+    if not configured_password:
+        return JSONResponse({"status": "error", "message": "Admin authentication is not configured."}, status_code=503)
+    if secrets.compare_digest(password, configured_password):
         request.session["admin_logged_in"] = True
         return JSONResponse({"status": "success"})
     return JSONResponse({"status": "error"}, status_code=401)
 
 @app.get("/api/admin/logout")
 async def admin_logout(request: Request):
-    request.session.clear()
+    request.session.pop("admin_logged_in", None)
     return RedirectResponse(url="/admin")
 
 @app.get("/api/admin/workers")
@@ -831,25 +917,33 @@ async def get_all_workers(request: Request):
     return response.json()
 
 @app.post("/api/admin/approve/{worker_id}")
-async def approve_worker(worker_id: str):
+async def approve_worker(worker_id: str, request: Request):
+    if not _is_admin_session(request.session):
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
     await supabase_request("PATCH", f"workers?id=eq.{worker_id}", data={"account_status": "Approved"})
     await notify_admin('worker_updated', {"id": worker_id, "account_status": "Approved"})
     return {"status": "success"}
 
 @app.post("/api/admin/reject/{worker_id}")
-async def reject_worker(worker_id: str):
+async def reject_worker(worker_id: str, request: Request):
+    if not _is_admin_session(request.session):
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
     await supabase_request("PATCH", f"workers?id=eq.{worker_id}", data={"account_status": "Rejected"})
     await notify_admin('worker_updated', {"id": worker_id, "account_status": "Rejected"})
     return {"status": "success"}
 
 @app.delete("/api/admin/delete/{worker_id}")
-async def delete_worker(worker_id: str):
+async def delete_worker(worker_id: str, request: Request):
+    if not _is_admin_session(request.session):
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
     await supabase_request("DELETE", f"workers?id=eq.{worker_id}")
     await notify_admin('worker_deleted', {"id": worker_id})
     return {"status": "success"}
 
 @app.post("/api/admin/toggle_availability/{worker_id}")
-async def toggle_availability(worker_id: str):
+async def toggle_availability(worker_id: str, request: Request):
+    if not _is_admin_session(request.session):
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
     # First get current status
     response = await supabase_request("GET", f"workers?id=eq.{worker_id}&select=availability")
     workers = response.json()
@@ -1803,6 +1897,8 @@ async def admin_create_ambassador(
     password: str = Form(...)
 ):
     """Create or update an ambassador account using SHA-256 hashing."""
+    if not _is_admin_session(request.session):
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
     phone = phone.strip().replace(" ", "")
     hashed = _amb_hash(password)   # clean 64-char hex — guaranteed to save to TEXT column
     print(f"[AMB CREATE] phone={phone} hash={hashed[:12]}...")
@@ -1850,6 +1946,9 @@ async def admin_create_ambassador(
 
 @app.post("/api/admin/ambassadors/{amb_id}/toggle")
 async def admin_toggle_ambassador(amb_id: str, request: Request):
+    if not _is_admin_session(request.session):
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
+
     resp = await supabase_request("GET", f"ambassadors?id=eq.{amb_id}&select=status")
     rows = resp.json()
     if not rows:
@@ -1860,6 +1959,9 @@ async def admin_toggle_ambassador(amb_id: str, request: Request):
 
 @app.delete("/api/admin/ambassadors/{amb_id}")
 async def admin_delete_ambassador(amb_id: str, request: Request):
+    if not _is_admin_session(request.session):
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
+
     resp = await supabase_request("GET", f"ambassadors?id=eq.{amb_id}&select=id")
     if not resp.json():
         return JSONResponse({"status": "error", "message": "Ambassador not found"}, status_code=404)
