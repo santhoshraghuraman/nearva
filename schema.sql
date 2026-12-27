@@ -1,7 +1,10 @@
--- Enable pgcrypto for UUID generation (if not already enabled)
+-- Nearva workers table schema.
+-- The application accesses this table through the FastAPI server using a
+-- server-only SUPABASE_SERVICE_ROLE_KEY. Do not add public anon/authenticated
+-- policies here. Apply security_lockdown.sql after all schema migrations.
+
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
--- Create the workers table
 CREATE TABLE IF NOT EXISTS public.workers (
     id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
@@ -25,17 +28,4 @@ CREATE TABLE IF NOT EXISTS public.workers (
     completed_jobs INTEGER DEFAULT 0
 );
 
--- Enable Row Level Security (RLS)
 ALTER TABLE public.workers ENABLE ROW LEVEL SECURITY;
-
--- Create Policy: Allow Public Read Access (so map works)
-CREATE POLICY "Allow Public Read Access" ON public.workers
-FOR SELECT USING (true);
-
--- Create Policy: Allow Public Insert Access (so registration works)
-CREATE POLICY "Allow Public Insert Access" ON public.workers
-FOR INSERT WITH CHECK (true);
-
--- Create Policy: Allow Update/Delete (Ideally restricted, but open for MVP Admin)
-CREATE POLICY "Allow All Access" ON public.workers
-FOR ALL USING (true);
