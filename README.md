@@ -38,11 +38,11 @@ create index idx_workers_status on workers(status);
 
 ### 2. Configure Environment
 1.  Open the `.env` file in the project folder.
-2.  Paste your **Project URL** and **anon public key** from Supabase settings (API section).
+2.  Paste your **Project URL** and **service-role key (server-side only)** from Supabase settings (API section).
 
 ```env
 SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_KEY=your-anon-key
+SUPABASE_SERVICE_ROLE_KEY=server-only-service-role-key
 ADMIN_PASSWORD=replace-with-a-long-random-secret
 ```
 
