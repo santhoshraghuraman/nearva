@@ -38,11 +38,11 @@ create index idx_workers_status on workers(status);
 
 ### 2. Configure Environment
 1.  Open the `.env` file in the project folder.
-2.  Paste your **Project URL** and **anon public key** from Supabase settings (API section).
+2.  Paste your **Project URL** and **service-role key (server-side only)** from Supabase settings (API section).
 
 ```env
 SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_KEY=your-anon-key
+SUPABASE_SERVICE_ROLE_KEY=server-only-service-role-key
 ADMIN_PASSWORD=replace-with-a-long-random-secret
 ```
 
@@ -65,3 +65,16 @@ The app will start at: `http://127.0.0.1:8000`
 -   **Service Discovery:** Filter by category (Plumber, Electrician, etc.).
 -   **Worker Registration:** Simple form to join the platform.
 -   **Admin Panel:** Manage workers (Approve/Reject/Delete).
+
+## Security & Deployment
+
+Nearva's FastAPI application uses a server-only Supabase service-role key. The key must never be exposed to browser code or committed to Git. Browser requests should go through the authenticated FastAPI endpoints.
+
+Before production deployment:
+1. Configure variables from .env.example in Vercel Project Settings. Use a new random session key and a unique administrator password.
+2. Set APP_ENV=production, OTP_DEV_MODE=false, and DEMO_SUBSCRIPTIONS_ENABLED=false.
+3. Set SOCKETIO_ALLOWED_ORIGINS to the exact production domains.
+4. Apply security_lockdown.sql in Supabase SQL Editor. It disables direct anon and authenticated access to public-schema tables and removes permissive RLS policies. The server-side service-role API continues to access data.
+5. Verify the deployment and test unauthenticated, user, worker, ambassador and administrator access separately.
+
+Never use the old password-reset SQL files or share credentials through source control. Rotate credentials that appeared in repository history; deleting current files does not revoke them.

@@ -1,9 +1,25 @@
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local environments and secrets
 .env
-.venv
-env/
+.env.*
+!.env.example
+.venv/
 venv/
+env/
+.vercel/
+
+# Local data and generated output
+*.db
+*.sqlite
+*.sqlite3
+*.log
+instance/
+logs/
+vercel_env*.txt
+vercel_out*.txt
 .DS_Store
-.vercel
-.env*.local

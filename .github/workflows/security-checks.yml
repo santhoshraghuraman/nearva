@@ -1,0 +1,27 @@
+name: Nearva security checks
+
+on:
+  push:
+    branches:
+      - security/nearva-hardening-2026-12
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  security-static:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile FastAPI entrypoint
+        run: python -m py_compile main.py api/index.py
+      - name: Run security regression checks
+        run: python -m unittest discover -s tests -v
