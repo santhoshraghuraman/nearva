@@ -43,8 +43,10 @@ create index idx_workers_status on workers(status);
 ```env
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_KEY=your-anon-key
-ADMIN_PASSWORD=admin123
+ADMIN_PASSWORD=replace-with-a-long-random-secret
 ```
+
+Use a unique, high-entropy secret in your local `.env` file. Do not use a shared/default password or commit `.env` to Git. Before deploying, verify that admin access is protected and keep the credential in your hosting provider's secret settings rather than in client-side code.
 
 ### 3. Install Dependencies
 ```bash
