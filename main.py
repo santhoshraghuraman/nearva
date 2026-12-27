@@ -9,6 +9,11 @@ import uvicorn
 import bcrypt
 import hashlib
 import secrets
+import base64
+import json
+from http.cookies import SimpleCookie
+from itsdangerous import TimestampSigner
+from itsdangerous.exc import BadSignature
 from starlette.middleware.sessions import SessionMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from datetime import datetime, timezone
@@ -54,7 +59,19 @@ async def lifespan(app: FastAPI):
     await http_client.aclose()
 
 app = FastAPI(lifespan=lifespan)
-sm = SocketManager(app=app, mount_location='/socket.io')
+SOCKETIO_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "SOCKETIO_ALLOWED_ORIGINS",
+        "https://nearva.in,https://www.nearva.in,http://localhost:8000,http://127.0.0.1:8000"
+    ).split(",")
+    if origin.strip()
+]
+sm = SocketManager(
+    app=app,
+    mount_location="/socket.io",
+    cors_allowed_origins=SOCKETIO_ALLOWED_ORIGINS
+)
 sio = sm._sio
 
 
@@ -77,7 +94,42 @@ def _chat_room_allowed(session: dict, chat_id: str) -> bool:
 def _personal_room_allowed(session: dict, room_id: str) -> bool:
     if _is_admin_session(session) and room_id == "admin_room":
         return True
-    return str(session.get("user_id") or session.get("worker_id") or "") == str(room_id)
+    user_id = session.get("user_id")
+    worker_id = session.get("worker_id")
+    return (
+        (user_id is not None and room_id == f"user_{user_id}")
+        or (worker_id is not None and room_id == f"worker_{worker_id}")
+    )
+
+def _session_from_socket_environ(environ: dict) -> dict:
+    """Read only a valid signed Starlette session from a Socket.IO handshake."""
+    scope = environ.get("asgi.scope", {}) if isinstance(environ, dict) else {}
+    scope_session = scope.get("session")
+    if isinstance(scope_session, dict) and scope_session:
+        return dict(scope_session)
+
+    cookie_header = ""
+    for name, value in scope.get("headers", []):
+        if name.lower() == b"cookie":
+            cookie_header = value.decode("latin-1")
+            break
+    if not cookie_header:
+        return {}
+
+    cookies = SimpleCookie()
+    try:
+        cookies.load(cookie_header)
+        session_cookie = cookies.get("session")
+        if session_cookie is None:
+            return {}
+        verified = TimestampSigner(SESSION_SECRET_KEY).unsign(
+            session_cookie.value.encode("utf-8"),
+            max_age=14 * 24 * 60 * 60
+        )
+        payload = json.loads(base64.b64decode(verified))
+        return payload if isinstance(payload, dict) else {}
+    except (BadSignature, ValueError, TypeError, json.JSONDecodeError):
+        return {}
 
 async def _socket_session(sid: str) -> dict:
     try:
@@ -101,9 +153,12 @@ async def handle_join(sid, data):
     if chat_id and _chat_room_allowed(identity, str(chat_id)):
         await sio.enter_room(sid, str(chat_id))
         return
-    own_room = identity.get("user_id") or identity.get("worker_id")
-    if own_room is not None:
-        await sio.enter_room(sid, str(own_room))
+    user_id = identity.get("user_id")
+    worker_id = identity.get("worker_id")
+    if user_id is not None:
+        await sio.enter_room(sid, f"user_{user_id}")
+    elif worker_id is not None:
+        await sio.enter_room(sid, f"worker_{worker_id}")
     if _is_admin_session(identity):
         await sio.enter_room(sid, "admin_room")
 
@@ -519,15 +574,20 @@ async def get_user_chats(user_id: str, request: Request):
 async def create_job_request(request: Request):
     try:
         body = await request.json()
-        user_id    = body.get("user_id", "")
-        user_phone = body.get("user_phone", "")
-        worker_id  = body.get("worker_id", "")
-        service    = body.get("service", "")
+        supplied_user_id = body.get("user_id")
+        worker_id = body.get("worker_id", "")
+        service = body.get("service", "")
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid request body.")
 
-    if not all([user_id, worker_id]):
-        raise HTTPException(status_code=422, detail="user_id and worker_id are required.")
+    user_id = request.session.get("user_id")
+    user_phone = request.session.get("user_phone")
+    if not user_id or not user_phone:
+        raise HTTPException(status_code=401, detail="Sign in before requesting a service.")
+    if supplied_user_id is not None and str(supplied_user_id) != str(user_id):
+        raise HTTPException(status_code=403, detail="User identity does not match the active session.")
+    if not worker_id:
+        raise HTTPException(status_code=422, detail="worker_id is required.")
 
     # Check if a pending/accepted request already exists between this pair
     check = await supabase_request(
@@ -559,7 +619,9 @@ async def create_job_request(request: Request):
 
 
 @app.get("/api/jobs/worker/{worker_id}")
-async def get_worker_jobs(worker_id: str):
+async def get_worker_jobs(worker_id: str, request: Request):
+    if str(request.session.get("worker_id") or "") != str(worker_id):
+        raise HTTPException(status_code=403, detail="You can only view your own job requests.")
     res = await supabase_request(
         "GET", f"job_requests?worker_id=eq.{worker_id}&order=created_at.desc&limit=50"
     )
@@ -571,8 +633,10 @@ async def get_worker_jobs(worker_id: str):
 
 
 @app.get("/api/jobs/user/{user_id}")
-async def get_user_jobs(user_id: str):
-    """Returns all jobs for a user, enriched with worker names."""
+async def get_user_jobs(user_id: str, request: Request):
+    """Returns jobs belonging to the authenticated user."""
+    if str(request.session.get("user_id") or "") != str(user_id):
+        raise HTTPException(status_code=403, detail="You can only view your own job requests.")
     res = await supabase_request(
         "GET", f"job_requests?user_id=eq.{user_id}&order=created_at.desc&limit=50"
     )
@@ -592,10 +656,17 @@ async def get_user_jobs(user_id: str):
 
 @app.patch("/api/jobs/{job_id}/status")
 async def update_job_status(job_id: str, request: Request):
-    # ── Subscription Guard ──
+    # Only the worker assigned to this job may change its status.
     worker_id = request.session.get("worker_id")
-    if worker_id:
-        worker_res = await supabase_request("GET", f"workers?id=eq.{worker_id}&select=subscription_status")
+    if not worker_id:
+        raise HTTPException(status_code=401, detail="Worker sign-in required.")
+    job_res = await supabase_request("GET", f"job_requests?id=eq.{job_id}&select=id,worker_id,status")
+    job_rows = job_res.json() if job_res.is_success else []
+    if not job_rows:
+        raise HTTPException(status_code=404, detail="Job request not found.")
+    if str(job_rows[0].get("worker_id")) != str(worker_id):
+        raise HTTPException(status_code=403, detail="You are not assigned to this job.")
+    worker_res = await supabase_request("GET", f"workers?id=eq.{worker_id}&select=subscription_status")
         w_data = worker_res.json()
         if w_data and w_data[0].get("subscription_status") == "EXPIRED":
             return JSONResponse({"status": "error", "message": "Subscription required to manage jobs."}, status_code=403)
@@ -640,19 +711,32 @@ async def update_job_status(job_id: str, request: Request):
 async def submit_feedback(request: Request):
     try:
         body = await request.json()
-        job_id    = body.get("job_id")
-        user_id   = body.get("user_id")
+        job_id = body.get("job_id")
         worker_id = body.get("worker_id")
-        rating    = int(body.get("rating"))
-        comment   = body.get("comment", "").strip()
+        rating = int(body.get("rating"))
+        comment = (body.get("comment") or "").strip()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid feedback data.")
 
-    if not all([job_id, user_id, worker_id, rating]):
+    user_id = request.session.get("user_id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Sign in before submitting feedback.")
+    if not all([job_id, worker_id, rating]):
         raise HTTPException(status_code=422, detail="Missing required feedback fields.")
-
     if rating < 1 or rating > 5:
         raise HTTPException(status_code=422, detail="Rating must be between 1 and 5.")
+    if len(comment) > 1000:
+        raise HTTPException(status_code=422, detail="Feedback comment must be 1,000 characters or fewer.")
+
+    job_res = await supabase_request("GET", f"job_requests?id=eq.{job_id}&select=id,user_id,worker_id,status")
+    job_rows = job_res.json() if job_res.is_success else []
+    if not job_rows:
+        raise HTTPException(status_code=404, detail="Completed job not found.")
+    job = job_rows[0]
+    if (str(job.get("user_id")) != str(user_id)
+            or str(job.get("worker_id")) != str(worker_id)
+            or job.get("status") != "completed"):
+        raise HTTPException(status_code=403, detail="Feedback is only allowed for your own completed job.")
 
     # Check if feedback already exists for this job
     check = await supabase_request("GET", f"feedbacks?job_id=eq.{job_id}&select=id")
@@ -690,14 +774,16 @@ async def submit_feedback(request: Request):
 
 @sio.on("connect")
 async def handle_connect(sid, environ, auth=None):
-    # The Socket.IO ASGI scope receives the signed Starlette session cookie.
-    scope = environ.get("asgi.scope", {})
-    http_session = scope.get("session", {})
+    identity = _session_from_socket_environ(environ)
     identity = {
-        key: http_session.get(key)
-        for key in ("admin_logged_in", "user_id", "worker_id", "worker_role")
+        key: identity.get(key)
+        for key in ("admin_logged_in", "user_id", "worker_id", "worker_role", "ambassador_id")
+        if identity.get(key) is not None
     }
+    if not any(identity.get(key) for key in ("admin_logged_in", "user_id", "worker_id", "ambassador_id")):
+        return False
     await sio.save_session(sid, identity)
+    return True
 
 @sio.on("register")
 async def handle_register(sid, data):
@@ -743,6 +829,7 @@ async def handle_typing(sid, data):
 
 @app.post("/api/register")
 async def register_worker(
+    request: Request,
     name: str = Form(...),
     phone: str = Form(...),
     password: str = Form(...),
@@ -821,6 +908,9 @@ async def register_worker(
         
     inserted_data = result.json()
     worker_id = inserted_data[0].get("id") if isinstance(inserted_data, list) and len(inserted_data) > 0 else None
+    if worker_id is not None:
+        request.session["worker_id"] = worker_id
+        request.session["worker_role"] = "worker"
 
     await notify_admin('worker_created', inserted_data[0] if isinstance(inserted_data, list) else inserted_data)
 
@@ -848,6 +938,9 @@ async def handle_verification_submit(request: Request):
         id_back = body.get("id_back")
         selfie = body.get("selfie")
         
+        session_worker_id = request.session.get("worker_id")
+        if not session_worker_id or str(session_worker_id) != str(worker_id):
+            raise HTTPException(status_code=403, detail="You can only submit verification for your own worker account.")
         if not all([worker_id, id_front, id_back, selfie]):
             return JSONResponse({"status": "error", "message": "Missing images or worker ID."}, status_code=400)
             
@@ -897,8 +990,8 @@ async def handle_verification_submit(request: Request):
 @app.post("/api/admin/login")
 async def admin_login(request: Request, password: str = Form(...)):
     configured_password = os.environ.get("ADMIN_PASSWORD")
-    if not configured_password:
-        return JSONResponse({"status": "error", "message": "Admin authentication is not configured."}, status_code=503)
+    if not configured_password or len(configured_password) < 16:
+        return JSONResponse({"status": "error", "message": "Set ADMIN_PASSWORD to a value of at least 16 characters."}, status_code=503)
     if secrets.compare_digest(password, configured_password):
         request.session["admin_logged_in"] = True
         return JSONResponse({"status": "success"})
@@ -1006,19 +1099,6 @@ async def public_ambassador_stats(ambassador_id: str):
         return JSONResponse({"total_workers": total, "approved_workers": approved, "pending_workers": pending})
     except:
         return JSONResponse({"total_workers": 0, "approved_workers": 0, "pending_workers": 0})
-
-@app.post("/api/admin/ambassadors")
-async def create_ambassador(request: Request, name: str = Form(...), phone: str = Form(...), area: str = Form(...)):
-    if not request.session.get("admin_logged_in"):
-        return JSONResponse({"status": "error"}, status_code=401)
-    # Ensure phone number formatting is valid (simple strip)
-    phone = "".join(filter(str.isdigit, phone))[-10:]
-    data = {"name": name, "phone": phone, "area": area, "status": "active"}
-    res = await supabase_request("POST", "ambassadors", data=data)
-    if res.status_code >= 400: return JSONResponse({"status": "error", "message": res.text}, status_code=400)
-    return {"status": "success"}
-
-
 
 @app.post("/api/admin/ambassadors/{id}/toggle")
 async def toggle_ambassador(request: Request, id: str):
@@ -1255,7 +1335,7 @@ async def user_verify_widget_token(request: Request):
             json={"authkey": msg91_auth_key, "access_token": access_token},
             timeout=10.0
         )
-        print(f"MSG91 Widget Verify [{verify_res.status_code}]: {verify_res.text}")
+        print(f"MSG91 Widget Verify status: {verify_res.status_code}")
         result = verify_res.json()
     except httpx.RequestError as e:
         print(f"MSG91 Widget Verify Error: {str(e)}")
@@ -1282,11 +1362,11 @@ async def user_verify_widget_token(request: Request):
             user = existing_users[0]
             now_iso = datetime.now(timezone.utc).isoformat()
             await supabase_request("PATCH", f"users?id=eq.{user['id']}", data={"last_login": now_iso})
-            print(f"[SUCCESS] Existing user logged in via Widget: {phone}")
+            print("[SUCCESS] Existing user logged in via verified widget.")
         else:
             create_res = await supabase_request("POST", "users", data={"phone": phone})
             user = create_res.json()[0]
-            print(f"[SUCCESS] New user registered via Widget: {phone}")
+            print("[SUCCESS] New user registered via verified widget.")
             await notify_admin('user_created', user)
 
         request.session["user_id"] = user["id"]
@@ -1313,7 +1393,7 @@ async def user_send_otp(request: Request):
     # Rate limit check
     _check_otp_rate_limit(phone)
 
-    dev_mode = os.environ.get("OTP_DEV_MODE", "false").lower() == "true"
+    dev_mode = os.environ.get("OTP_DEV_MODE", "false").lower() == "true" and os.environ.get("APP_ENV", "").lower() == "development"
     
     if dev_mode:
         import random
@@ -1322,7 +1402,7 @@ async def user_send_otp(request: Request):
         DEV_OTP_STORE[phone] = {"otp": otp, "expires_at": expiry}
         
         print("\n" + "="*50)
-        print(f"[OTP] DEV MODE OTP for +91{phone}: {otp}")
+        print("[OTP] Development OTP generated; value omitted from logs.")
         print("="*50 + "\n")
         
         return JSONResponse({"status": "success", "message": "OTP generated (Dev Mode)."})
@@ -1344,7 +1424,7 @@ async def user_send_otp(request: Request):
         result = res.json()
         
         if result.get("type") == "success":
-            print(f"[SUCCESS] OTP sent successfully via MSG91 to {phone}")
+            print("[SUCCESS] OTP sent successfully via MSG91.")
             return JSONResponse({"status": "success", "message": "OTP sent successfully."})
         else:
             print(f"[ERROR] MSG91 Send OTP Error: {result.get('message')}")
@@ -1369,30 +1449,7 @@ async def user_verify_otp(request: Request):
     # Support redirection after login (Capture early for use in all branches)
     next_url = body.get("next", "/")
 
-    # ── HARDCODED TEST ACCOUNTS (Always work, bypasses MSG91) ─────────────
-    TEST_ACCOUNTS = {
-        "9597482995": "1234",
-        "7418562267": "5678",
-        "6381279316": "9012"
-    }
-    
-    if phone in TEST_ACCOUNTS and TEST_ACCOUNTS[phone] == otp:
-        print(f"[BYPASS] TEST ACCOUNT BYPASS: {phone} logged in with {otp}")
-        check_res = await supabase_request("GET", f"users?phone=eq.{phone}&select=id,phone")
-        existing_users = check_res.json()
-        if existing_users:
-            user = existing_users[0]
-            await supabase_request("PATCH", f"users?id=eq.{user['id']}", data={"last_login": datetime.now(timezone.utc).isoformat()})
-        else:
-            create_res = await supabase_request("POST", "users", data={"phone": phone})
-            user = create_res.json()[0]
-            await notify_admin('user_created', user)
-
-        request.session["user_id"] = user["id"]
-        request.session["user_phone"] = phone
-        return JSONResponse({"status": "success", "message": "Login successful (Test Bypass).", "redirect": "/user/dashboard"})
-
-    dev_mode = os.environ.get("OTP_DEV_MODE", "false").lower() == "true"
+    dev_mode = os.environ.get("OTP_DEV_MODE", "false").lower() == "true" and os.environ.get("APP_ENV", "").lower() == "development"
     
     # ── DEV MODE: Verify from in-memory store ─────────────────────────────
     if dev_mode:
@@ -1405,7 +1462,7 @@ async def user_verify_otp(request: Request):
             raise HTTPException(status_code=401, detail="OTP expired. Request a new one.")
         
         DEV_OTP_STORE.pop(phone, None)
-        print(f"[SUCCESS] DEV MODE: OTP verified for {phone}")
+        print("[SUCCESS] Development OTP verified.")
         
         check_res = await supabase_request("GET", f"users?phone=eq.{phone}&select=id,phone")
         existing_users = check_res.json()
@@ -1442,11 +1499,11 @@ async def user_verify_otp(request: Request):
         if existing_users:
             user = existing_users[0]
             await supabase_request("PATCH", f"users?id=eq.{user['id']}", data={"last_login": datetime.now(timezone.utc).isoformat()})
-            print(f"[SUCCESS] Existing user logged in via real OTP: {phone}")
+            print("[SUCCESS] Existing user logged in via verified OTP.")
         else:
             create_res = await supabase_request("POST", "users", data={"phone": phone})
             user = create_res.json()[0]
-            print(f"[SUCCESS] New user registered via real OTP: {phone}")
+            print("[SUCCESS] New user registered via verified OTP.")
             await notify_admin('user_created', user)
 
         request.session["user_id"] = user["id"]
@@ -1582,6 +1639,11 @@ async def worker_subscribe(request: Request):
     worker_id = request.session.get("worker_id")
     if not worker_id:
         return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
+    if os.environ.get("APP_ENV", "").lower() != "development" or os.environ.get("DEMO_SUBSCRIPTIONS_ENABLED", "false").lower() != "true":
+        return JSONResponse(
+            {"status": "error", "message": "Subscription activation must be completed through the payment provider."},
+            status_code=503
+        )
         
     from datetime import datetime, timezone, timedelta
     expiry = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
@@ -1602,23 +1664,24 @@ async def worker_subscribe(request: Request):
 #  COMMUNITY AMBASSADOR SYSTEM
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# ── Password helpers (SHA-256 — clean hex, no encoding issues) ──────────────
+# ── Password helpers ────────────────────────────────────────────────────────
 def _amb_hash(password: str) -> str:
-    """Return SHA-256 hex digest of password (simple, reliable, no binary encoding issues)."""
-    return hashlib.sha256(password.strip().encode("utf-8")).hexdigest()
+    """Hash new ambassador passwords with bcrypt."""
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
 
 def _amb_verify(password: str, stored: str) -> bool:
-    """Verify ambassador password against stored hash (SHA-256 or bcrypt legacy)."""
+    """Verify bcrypt hashes and temporarily support legacy SHA-256 hashes."""
     if not stored:
         return False
-    # SHA-256 hashes are exactly 64 hex chars
+    if stored.startswith(("$2a$", "$2b$", "$2y$")):
+        try:
+            return bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
+        except (ValueError, TypeError):
+            return False
     if len(stored) == 64:
-        return secrets.compare_digest(_amb_hash(password), stored)
-    # Fallback: bcrypt (for any legacy records)
-    try:
-        return bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
-    except Exception:
-        return False
+        legacy = hashlib.sha256(password.strip().encode("utf-8")).hexdigest()
+        return secrets.compare_digest(legacy, stored)
+    return False
 
 # ── Special headers that bypass RLS (service_role key already set globally) ──
 def _admin_headers():
@@ -1635,14 +1698,14 @@ async def _supabase_admin_patch(endpoint: str, data: dict):
     """PATCH using service-role headers that bypass all RLS."""
     url = f"{SUPABASE_URL}/rest/v1/{endpoint}"
     resp = await http_client.request("PATCH", url, headers=_admin_headers(), json=data)
-    print(f"[ADMIN PATCH] {endpoint} -> {resp.status_code} | {resp.text[:200]}")
+    print(f"[ADMIN PATCH] {endpoint} -> {resp.status_code}")
     return resp
 
 async def _supabase_admin_post(endpoint: str, data: dict):
     """POST using service-role headers that bypass all RLS."""
     url = f"{SUPABASE_URL}/rest/v1/{endpoint}"
     resp = await http_client.request("POST", url, headers=_admin_headers(), json=data)
-    print(f"[ADMIN POST] {endpoint} -> {resp.status_code} | {resp.text[:200]}")
+    print(f"[ADMIN POST] {endpoint} -> {resp.status_code}")
     return resp
 
 
@@ -1659,12 +1722,12 @@ async def ambassador_login(
     password: str = Form(...)
 ):
     phone_clean = phone.strip().replace(" ", "")
-    print(f"[AMB LOGIN] phone='{phone_clean}'")
+    # Ambassador login phone omitted from application logs.
 
     resp = await supabase_request("GET",
         f"ambassadors?phone=eq.{phone_clean}&select=id,name,phone,area,password_hash,status")
     records = resp.json()
-    print(f"[AMB LOGIN] records found: {len(records)}")
+    # Account lookup details omitted from application logs.
 
     if not records:
         return templates.TemplateResponse(request=request, name="ambassador_login.html",
@@ -1672,7 +1735,6 @@ async def ambassador_login(
 
     amb = records[0]
     stored = amb.get("password_hash") or ""
-    print(f"[AMB LOGIN] name={amb.get('name')} status={amb.get('status')} hash_len={len(stored)}")
 
     if amb.get("status") != "active":
         return templates.TemplateResponse(request=request, name="ambassador_login.html",
@@ -1685,6 +1747,13 @@ async def ambassador_login(
     if not _amb_verify(password, stored):
         return templates.TemplateResponse(request=request, name="ambassador_login.html",
             context={"error": "Incorrect password. Please try again."})
+
+    if len(stored) == 64:
+        await supabase_request(
+            "PATCH",
+            f"ambassadors?id=eq.{amb['id']}",
+            data={"password_hash": _amb_hash(password)}
+        )
 
     request.session["ambassador_id"]    = amb["id"]
     request.session["ambassador_name"]  = amb["name"]
@@ -1755,21 +1824,11 @@ async def _ambassador_set_status(worker_id: str, new_status: str, request: Reque
         f"workers?id=eq.{worker_id}&ambassador_id=eq.{ambassador_id}&select=id,name")
     worker_rows = check.json() if check.is_success else []
 
-    # Fallback check: worker ID exists at all (for pre-migration workers that lack ambassador_id)
     if not worker_rows:
-        fallback = await supabase_request("GET", f"workers?id=eq.{worker_id}&select=id,name,ambassador_id")
-        fb_rows = fallback.json() if fallback.is_success else []
-        if fb_rows:
-            existing_amb = fb_rows[0].get("ambassador_id")
-            if existing_amb and existing_amb != ambassador_id:
-                print(f"[AMB ACTION] DENIED: worker {worker_id} belongs to different ambassador {existing_amb}")
-                return JSONResponse({"status": "error", "message": "This worker is not assigned to you"}, status_code=403)
-            # Worker exists but has no ambassador_id (pre-migration) — claim + update
-            print(f"[AMB ACTION] Pre-migration worker {worker_id} - linking to ambassador {ambassador_id}")
-            await supabase_request("PATCH", f"workers?id=eq.{worker_id}",
-                data={"ambassador_id": ambassador_id})
-        else:
-            return JSONResponse({"status": "error", "message": "Worker not found"}, status_code=404)
+        return JSONResponse(
+            {"status": "error", "message": "This worker is not assigned to your ambassador account."},
+            status_code=403
+        )
 
     result = await supabase_request("PATCH", f"workers?id=eq.{worker_id}",
         data={"account_status": new_status})
@@ -1791,9 +1850,12 @@ async def ambassador_reject_worker(worker_id: str, request: Request):
 
 @app.get("/api/ambassador/verification/{worker_id}")
 async def get_worker_verification(worker_id: str, request: Request):
-    if not request.session.get("ambassador_id"):
+    ambassador_id = request.session.get("ambassador_id")
+    if not ambassador_id:
         return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
-    
+    assignment = await supabase_request("GET", f"workers?id=eq.{worker_id}&ambassador_id=eq.{ambassador_id}&select=id")
+    if not assignment.is_success or not assignment.json():
+        return JSONResponse({"status": "error", "message": "Worker is not assigned to you."}, status_code=403)
     res = await supabase_request("GET", f"verifications?worker_id=eq.{worker_id}&order=created_at.desc&limit=1")
     verifs = res.json()
     if not verifs:
@@ -1802,9 +1864,13 @@ async def get_worker_verification(worker_id: str, request: Request):
 
 @app.post("/api/ambassador/verify_action/{worker_id}")
 async def action_worker_verification(worker_id: str, request: Request):
-    if not request.session.get("ambassador_id"):
+    ambassador_id = request.session.get("ambassador_id")
+    if not ambassador_id:
         return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
-        
+    assignment = await supabase_request("GET", f"workers?id=eq.{worker_id}&ambassador_id=eq.{ambassador_id}&select=id")
+    if not assignment.is_success or not assignment.json():
+        return JSONResponse({"status": "error", "message": "Worker is not assigned to you."}, status_code=403)
+
     try:
         body = await request.json()
         action = body.get("action") # 'approve' or 'reject'
@@ -1901,7 +1967,7 @@ async def admin_create_ambassador(
         return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
     phone = phone.strip().replace(" ", "")
     hashed = _amb_hash(password)   # clean 64-char hex — guaranteed to save to TEXT column
-    print(f"[AMB CREATE] phone={phone} hash={hashed[:12]}...")
+    print("[AMB CREATE] Ambassador credentials processed.")
 
     # Check existing
     existing = await supabase_request("GET", f"ambassadors?phone=eq.{phone}&select=id,name")
