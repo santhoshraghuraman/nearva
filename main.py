@@ -39,11 +39,19 @@ cloudinary.config(
 
 # Supabase Config
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
 
+if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+    raise RuntimeError(
+        "Nearva requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY. "
+        "Keep the service-role key only in server-side Vercel environment variables."
+    )
+
+# This key is used only by the server. Never expose it through templates,
+# public JavaScript, client bundles, logs, or API responses.
 SUPABASE_HEADERS = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
+    "apikey": SUPABASE_SERVICE_ROLE_KEY,
+    "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
     "Content-Type": "application/json",
     "Prefer": "return=representation"
 }
@@ -679,9 +687,9 @@ async def update_job_status(job_id: str, request: Request):
     if str(job_rows[0].get("worker_id")) != str(worker_id):
         raise HTTPException(status_code=403, detail="You are not assigned to this job.")
     worker_res = await supabase_request("GET", f"workers?id=eq.{worker_id}&select=subscription_status")
-        w_data = worker_res.json()
-        if w_data and w_data[0].get("subscription_status") == "EXPIRED":
-            return JSONResponse({"status": "error", "message": "Subscription required to manage jobs."}, status_code=403)
+    w_data = worker_res.json()
+    if w_data and w_data[0].get("subscription_status") == "EXPIRED":
+        return JSONResponse({"status": "error", "message": "Subscription required to manage jobs."}, status_code=403)
 
     try:
         body = await request.json()
@@ -1697,13 +1705,13 @@ def _amb_verify(password: str, stored: str) -> bool:
 
 # ── Special headers that bypass RLS (service_role key already set globally) ──
 def _admin_headers():
-    """Return Supabase headers with explicit service-role bypass and representation."""
+    """Return service-role headers for server-side, session-guarded admin operations."""
     return {
-        "apikey":         SUPABASE_KEY,
-        "Authorization":  f"Bearer {SUPABASE_KEY}",
-        "Content-Type":   "application/json",
-        "Prefer":         "return=representation",
-        "X-Client-Info":  "nearva-admin/1.0",
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+        "X-Client-Info": "nearva-admin/1.0",
     }
 
 async def _supabase_admin_patch(endpoint: str, data: dict):
