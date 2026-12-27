@@ -235,6 +235,15 @@ app.add_middleware(
     same_site="lax",
     https_only=os.environ.get("VERCEL") == "1"
 )
+
+@app.middleware("http")
+async def same_origin_protection(request: Request, call_next):
+    """Reject state-changing browser requests from origins outside the allowlist."""
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        if origin and origin.rstrip("/") not in set(SOCKETIO_ALLOWED_ORIGINS):
+            return JSONResponse({"detail": "Cross-origin request rejected."}, status_code=403)
+    return await call_next(request)
 app.add_middleware(GZipMiddleware, minimum_size=1000) # Compress responses > 1KB
 
 async def supabase_request(method: str, endpoint: str, data: dict = None, params: dict = None):
@@ -330,9 +339,12 @@ async def get_worker_count(lat: float = None, lng: float = None):
         return JSONResponse({"count": FALLBACK_COUNT})
 
 @app.get("/api/workers")
-async def get_workers(category: str = "All", lat: float = None, lng: float = None):
-    # Master Optimization: Fetch ONLY minimum required fields for map rendering
-    fields = "id,name,phone,service,experience,area,latitude,longitude,is_online,last_active,profile_photo,verification_status,subscription_status,ambassadors(name)"
+async def get_workers(request: Request, category: str = "All", lat: float = None, lng: float = None):
+    # Public discovery omits direct contact numbers. A signed-in user/admin
+    # receives phone details for the login-gated contact action.
+    fields = "id,name,service,experience,area,latitude,longitude,is_online,last_active,profile_photo,verification_status,subscription_status,ambassadors(name)"
+    if request.session.get("user_id") or _is_admin_session(request.session):
+        fields += ",phone"
     query = f"workers?verification_status=eq.VERIFIED&subscription_status=neq.EXPIRED&latitude=not.is.null&longitude=not.is.null&select={fields}"
     
     # 1. Category Filtering
@@ -1056,7 +1068,7 @@ async def toggle_availability(worker_id: str, request: Request):
 @app.get("/api/ambassadors")
 async def get_ambassadors():
     # Fetch all active ambassadors
-    amb_resp = await supabase_request("GET", "ambassadors?status=eq.active&select=id,name,area,phone&order=name.asc")
+    amb_resp = await supabase_request("GET", "ambassadors?status=eq.active&select=id,name,area&order=name.asc")
     ambs = amb_resp.json() if amb_resp.is_success else []
     
     # Efficiently fetch worker counts
@@ -1197,7 +1209,7 @@ async def worker_login(request: Request, phone: str = Form(...), password: str =
     workers = response.json()
     
     if not workers:
-        return JSONResponse({"status": "error", "message": "Phone number not found."}, status_code=404)
+        return JSONResponse({"status": "error", "message": "Invalid phone number or password."}, status_code=401)
     
     worker = workers[0]
     
