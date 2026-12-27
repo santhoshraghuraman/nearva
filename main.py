@@ -268,7 +268,7 @@ async def supabase_request(method: str, endpoint: str, data: dict = None, params
         response = await http_client.request(method, url, headers=SUPABASE_HEADERS, json=data, params=params)
         
         if response.status_code >= 400:
-            print(f"Supabase Error [{response.status_code}]: {response.text}")
+            print(f"Supabase request failed with HTTP {response.status_code}.")
             raise HTTPException(
                 status_code=response.status_code, 
                 detail=f"Database operational error: {response.text}"
@@ -1011,13 +1011,13 @@ async def handle_verification_submit(request: Request):
         }
         v_res = await supabase_request("POST", "verifications", data=verification_data)
         if not v_res.is_success:
-            print(f"Supabase error inserting verification: {v_res.text}")
+            print("Supabase rejected the verification insert.")
             return JSONResponse({"status": "error", "message": "Failed to save verification record."}, status_code=500)
             
         # Update worker verification_status
         w_res = await supabase_request("PATCH", f"workers?id=eq.{worker_id}", data={"verification_status": "UNDER_REVIEW"})
         if not w_res.is_success:
-            print(f"Supabase error updating worker status: {w_res.text}")
+            print("Supabase rejected the worker verification-status update.")
         
         await notify_admin('worker_updated', {"id": worker_id, "verification_status": "UNDER_REVIEW"})
             
@@ -1048,7 +1048,10 @@ async def admin_logout(request: Request):
 async def get_all_workers(request: Request):
     if not request.session.get("admin_logged_in"):
         return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
-    response = await supabase_request("GET", "workers?select=*,ambassadors(name)&order=created_at.desc")
+    response = await supabase_request(
+        "GET",
+        "workers?select=id,name,phone,service,experience,area,latitude,longitude,availability,is_online,status,last_active,last_status_update,account_status,profile_photo,rating_avg,review_count,is_verified,completed_jobs,verification_status,subscription_status,subscription_expiry,created_at,ambassadors(name)&order=created_at.desc"
+    )
     return response.json()
 
 @app.post("/api/admin/approve/{worker_id}")
@@ -1206,7 +1209,7 @@ async def update_worker_profile(
     profile_photo: str = Form(None)
 ):
     session_worker_id = request.session.get("worker_id")
-    if str(session_worker_id) != str(id):
+    if not session_worker_id or str(session_worker_id) != str(id):
         return JSONResponse({"status": "error", "message": "Unauthorized access."}, status_code=403)
         
     data = {
@@ -1223,7 +1226,7 @@ async def update_worker_profile(
 @app.get("/api/worker/profile/{worker_id}")
 async def get_worker_profile(worker_id: str, request: Request):
     session_worker_id = request.session.get("worker_id")
-    if str(session_worker_id) != str(worker_id):
+    if not session_worker_id or str(session_worker_id) != str(worker_id):
         return JSONResponse({"status": "error", "message": "Unauthorized access."}, status_code=403)
         
     response = await supabase_request("GET", f"workers?id=eq.{worker_id}&select=id,name,phone,service,experience,profile_photo")
@@ -1389,10 +1392,11 @@ async def user_verify_widget_token(request: Request):
         raise HTTPException(status_code=401, detail=f"Verification failed: {err_msg}")
 
     # Extract phone from MSG91 response if not provided
-    verified_mobile = result.get("mobile", result.get("phone", ""))
-    if verified_mobile:
-        phone = "".join(filter(str.isdigit, str(verified_mobile)))[-10:]
-
+    # Never trust a client-supplied phone number when the provider response omits one.
+    verified_mobile = result.get("mobile") or result.get("phone")
+    if not verified_mobile:
+        raise HTTPException(status_code=401, detail="The verification provider did not return a verified phone number.")
+    phone = "".join(filter(str.isdigit, str(verified_mobile)))[-10:]
     if not phone or len(phone) != 10:
         raise HTTPException(status_code=422, detail="Unable to determine phone number from verification.")
 
@@ -1965,7 +1969,7 @@ async def admin_list_ambassadors(request: Request):
         
         print(f"DEBUG [Admin]: Ambassadors Fetch Status: {amb_resp.status_code}")
         if not amb_resp.is_success:
-            print(f"DEBUG [Admin]: Ambassadors Fetch Error: {amb_resp.text}")
+            print(f"DEBUG [Admin]: Ambassadors fetch failed with HTTP {amb_resp.status_code}.")
             
         ambassadors = amb_resp.json() if amb_resp.is_success else []
         print(f"DEBUG [Admin]: Ambassadors Count: {len(ambassadors)}")
@@ -2114,7 +2118,7 @@ async def admin_list_users(request: Request):
     print(f"DEBUG [Admin]: Users Fetch Status: {resp.status_code}")
     
     if not resp.is_success:
-        print(f"DEBUG [Admin]: Users Fetch Error: {resp.text}")
+        print(f"DEBUG [Admin]: Users fetch failed with HTTP {resp.status_code}.")
         return []
         
     data = resp.json()
