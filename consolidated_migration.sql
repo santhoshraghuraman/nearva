@@ -36,17 +36,9 @@ BEGIN
     END IF;
 END $$;
 
--- 4. Enable RLS (Run outside block for safety)
+-- 4. Enable RLS without permissive public policies.
 ALTER TABLE public.ambassadors ENABLE ROW LEVEL SECURITY;
-
-DROP POLICY IF EXISTS "Allow Public Read Access on ambassadors" ON public.ambassadors;
-CREATE POLICY "Allow Public Read Access on ambassadors" ON public.ambassadors FOR SELECT USING (true);
-
-DROP POLICY IF EXISTS "Allow Public Insert Access on ambassadors" ON public.ambassadors;
-CREATE POLICY "Allow Public Insert Access on ambassadors" ON public.ambassadors FOR INSERT WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow Admin Update/Delete on ambassadors" ON public.ambassadors;
-CREATE POLICY "Allow Admin Update/Delete on ambassadors" ON public.ambassadors FOR ALL USING (true);
+ALTER TABLE public.workers ENABLE ROW LEVEL SECURITY;
 
 -- 5. Seed Initial referral_codes for existing ambassadors
 UPDATE public.ambassadors 
